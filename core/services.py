@@ -138,11 +138,12 @@ def eligible_course_ids(student, passed=None, courses=None):
         if course.semester is not None and course.semester > annual_max_cycle:
             continue
 
-        # 3. Evaluación de Prerrequisitos (directos y transitivos dentro del par anual)
+        # 3. Evaluación de Prerrequisitos (directos y transitivos respecto al par anual del curso)
+        course_pair_start = ((course.semester - 1) // 2) * 2 + 1 if course.semester else 1
         reqs_ok = True
         for p in course.prerequisites.all():
             if p.pk not in passed:
-                if p.semester is None or p.semester < annual_start_cycle:
+                if p.semester is None or p.semester < course_pair_start:
                     reqs_ok = False
                     break
                 if p.pk not in eligible:
