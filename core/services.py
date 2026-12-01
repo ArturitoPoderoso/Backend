@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from django.db import transaction
-from django.db.models import Count
+from django.db.models import Count, Max
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
@@ -83,21 +83,24 @@ def passed_course_ids(student):
 
 
 def student_official_cycle(student):
-    passed = passed_course_ids(student)
-    if not passed:
-        return 1
-    courses = list(Course.objects.filter(plan=student.plan, id__in=passed))
-    semesters = [c.semester for c in courses if c.semester is not None]
-    return max(semesters, default=1)
+    g_max = FinalGrade.objects.filter(
+        student=student, passed=True, course__plan_id=student.plan_id
+    ).aggregate(m=Max("course__semester"))["m"]
+    e_max = EnrollmentLine.objects.filter(
+        enrollment__student=student, section__course__plan_id=student.plan_id
+    ).aggregate(m=Max("section__course__semester"))["m"]
+    vals = [v for v in (g_max, e_max) if v is not None]
+    return max(vals, default=1)
 
 
-def eligible_course_ids(student, passed=None):
+def eligible_course_ids(student, passed=None, courses=None):
     """Cursos que el alumno puede llevar en el modelo de Matrícula Anual UNFV:
     Su par de ciclos anuales proyectados (ej. 7mo + 8vo) o cursos pendientes de años anteriores
     cuyos prerrequisitos de años anteriores hayan sido aprobados.
     """
     passed = passed if passed is not None else passed_course_ids(student)
-    courses = list(Course.objects.filter(plan=student.plan).prefetch_related("prerequisites").order_by("semester"))
+    if courses is None:
+        courses = list(Course.objects.filter(plan=student.plan).prefetch_related("prerequisites").order_by("semester"))
     pending = [course for course in courses if course.pk not in passed]
     if not pending:
         return set()

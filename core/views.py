@@ -1,7 +1,7 @@
 import json
 from io import BytesIO
 
-from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
+from django.contrib.auth import login, logout, update_session_auth_hash
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.contrib.auth.tokens import default_token_generator
@@ -66,24 +66,28 @@ def login_view(request):
     except (ValueError, TypeError):
         return JsonResponse({"detail": "JSON inválido"}, status=400)
     identifier = str(body.get("email") or body.get("username") or "").strip()
-    username = identifier
+    qs = User.objects.select_related("student__plan", "teacher", "profile_photo", "security")
     if "@" in identifier:
-        matches = list(User.objects.filter(email__iexact=identifier).values_list("username", flat=True)[:2])
-        username = matches[0] if len(matches) == 1 else ""
+        matches = list(qs.filter(email__iexact=identifier)[:2])
+        user = matches[0] if len(matches) == 1 else None
     else:
-        user_match = User.objects.filter(Q(username__iexact=identifier) | Q(student__student_code__iexact=identifier)).first()
-        if user_match:
-            username = user_match.username
-    user = authenticate(request, username=username, password=body.get("password", ""))
-    if not user or not user.is_active or not available_roles(user):
+        user = qs.filter(Q(username__iexact=identifier) | Q(student__student_code__iexact=identifier)).first()
+    if (
+        not user
+        or not user.is_active
+        or not user.check_password(body.get("password", ""))
+        or not available_roles(user)
+    ):
         return JsonResponse({"detail": "Credenciales inválidas"}, status=400)
-    login(request, user)
+    login(request, user, backend="django.contrib.auth.backends.ModelBackend")
     roles = available_roles(user)
     if len(roles) == 1:
         request.session["active_role"] = roles[0]
     else:
         request.session.pop("active_role", None)
-    return JsonResponse(identity(user, request.session.get("active_role")))
+    payload = build_me_payload(user, request.session.get("active_role"))
+    payload["csrfToken"] = get_token(request)
+    return JsonResponse(payload)
 
 
 def validate_new_password(password, user=None):
@@ -114,7 +118,9 @@ def change_password(request):
     security.save()
     update_session_auth_hash(request, request.user)
     audit(request.user, "cuenta.contrasena_cambiada", request.user.username)
-    return JsonResponse(identity(request.user, request.session.get("active_role")))
+    payload = build_me_payload(request.user, request.session.get("active_role"))
+    payload["csrfToken"] = get_token(request)
+    return JsonResponse(payload)
 
 
 @csrf_protect
@@ -211,11 +217,14 @@ def logout_view(request):
 
 class SelectRole(APIView):
     def post(self, request):
+        user = User.objects.select_related("student__plan", "teacher", "profile_photo", "security").get(
+            pk=request.user.pk
+        )
         role = request.data.get("role")
-        if role not in available_roles(request.user):
+        if role not in available_roles(user):
             raise PermissionDenied("La cuenta no tiene ese perfil.")
         request.session["active_role"] = role
-        return Response(identity(request.user, role))
+        return Response(build_me_payload(user, role))
 
 
 class MyPhoto(APIView):
@@ -334,26 +343,34 @@ def audit(user, action, obj, detail=None):
     AuditLog.objects.create(actor=user, action=action, target=str(obj)[:160], detail=detail or {})
 
 
+def build_me_payload(user, role=None):
+    data = identity(user, role)
+    period = Period.objects.filter(is_current=True).first()
+    data["period"] = (
+        {"id": period.pk, "code": period.code, "status": period.status, "max_credits": period.max_credits}
+        if period
+        else None
+    )
+    if data["role"] == "student":
+        student = need_student(user)
+        data["student_code"] = student.student_code
+        data["plan"] = student.plan.name
+        data["plan_active"] = student.plan.active
+        data["official_cycle"] = student_official_cycle(student)
+        year = period.code[:4] if period else ""
+        data["has_enrollment"] = (
+            Enrollment.objects.filter(student=student, period__code__startswith=year).exists() if year else False
+        )
+    return data
+
+
 class Me(APIView):
     def get(self, request):
-        role = request.session.get("active_role")
-        data = identity(request.user, role)
-        period = Period.objects.filter(is_current=True).first()
-        data["period"] = (
-            {"id": period.pk, "code": period.code, "status": period.status, "max_credits": period.max_credits}
-            if period
-            else None
+        user = User.objects.select_related("student__plan", "teacher", "profile_photo", "security").get(
+            pk=request.user.pk
         )
-        if data["role"] == "student":
-            student = need_student(request.user)
-            data["student_code"] = student.student_code
-            data["plan"] = student.plan.name
-            data["plan_active"] = student.plan.active
-            data["official_cycle"] = student_official_cycle(student)
-            year = period.code[:4] if period else ""
-            annual_periods = Period.objects.filter(code__startswith=year) if year else []
-            data["has_enrollment"] = Enrollment.objects.filter(student=student, period__in=annual_periods).exists()
-        return Response(data)
+        role = request.session.get("active_role")
+        return Response(build_me_payload(user, role))
 
 
 
@@ -441,9 +458,15 @@ class Catalog(APIView):
         student = need_student(request.user)
         period = current_period()
         year = period.code[:4]
-        annual_periods = Period.objects.filter(code__startswith=year)
+        annual_periods = list(Period.objects.filter(code__startswith=year))
         passed = passed_course_ids(student)
-        eligible = eligible_course_ids(student, passed)
+        courses = list(
+            Course.objects.filter(plan=student.plan)
+            .select_related("plan")
+            .prefetch_related("prerequisites")
+            .order_by("semester", "curricular_code")
+        )
+        eligible = eligible_course_ids(student, passed, courses=courses)
         sections = (
             Section.objects.filter(period__in=annual_periods, published=True, course_id__in=eligible)
             .select_related("course", "period", "teacher")
@@ -454,13 +477,7 @@ class Catalog(APIView):
         return Response(
             {
                 "period": {"code": period.code, "status": period.status, "max_credits": period.max_credits},
-                "courses": [
-                    course_info(c, passed, eligible)
-                    for c in Course.objects.filter(plan=student.plan)
-                    .select_related("plan")
-                    .prefetch_related("prerequisites")
-                    .order_by("semester", "curricular_code")
-                ],
+                "courses": [course_info(c, passed, eligible) for c in courses],
                 "sections": [section_info(s) for s in sections],
             }
         )
@@ -879,7 +896,7 @@ class AdminSection(APIView):
     @transaction.atomic
     def patch(self, request, pk):
         need_admin(request.user)
-        section = Section.objects.filter(pk=pk).first()
+        section = Section.objects.select_related("period", "course", "teacher").prefetch_related("meetings").filter(pk=pk).first()
         if not section:
             raise NotFound()
         Period.objects.select_for_update().get(pk=section.period_id)
@@ -923,8 +940,11 @@ class AdminSection(APIView):
             for meeting in section.meetings.all():
                 check_meeting_resources(section, meeting)
         section.save()
+        if hasattr(section, "_prefetched_objects_cache"):
+            section._prefetched_objects_cache.pop("meetings", None)
         audit(request.user, "seccion.actualizada", section, {"fields": list(request.data.keys())})
-        return Response({"ok": True})
+        section.occupied = section.enrollment_lines.count()
+        return Response({"ok": True, "section": dict(section_info(section), period=section.period.code)})
 
 
 def save_meetings(section, meetings):
