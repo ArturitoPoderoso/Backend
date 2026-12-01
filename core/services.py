@@ -109,12 +109,24 @@ def eligible_course_ids(student, passed=None, courses=None):
     chosen_tracks = {c.elective_track for c in courses if c.pk in passed and c.elective_track}
 
     mandatory_pending = [course for course in pending if not course.elective_track]
-    first_pending_cycle = mandatory_pending[0].semester if mandatory_pending and mandatory_pending[0].semester else (pending[0].semester or 1)
+    first_pending_cycle = (
+        mandatory_pending[0].semester if mandatory_pending and mandatory_pending[0].semester else (pending[0].semester or 1)
+    )
+    pending_block_start = ((first_pending_cycle - 1) // 2) * 2 + 1
 
-    # Determinar el par de ciclos anuales del alumno (ej: 1-2, 3-4, 5-6, 7-8, 9-10)
-    # El inicio del par anual siempre es un ciclo impar
-    annual_start_cycle = ((first_pending_cycle - 1) // 2) * 2 + 1
-    annual_max_cycle = annual_start_cycle + 1
+    passed_semesters = [c.semester for c in courses if c.pk in passed and c.semester is not None]
+    max_passed_cycle = max(passed_semesters, default=0)
+    if max_passed_cycle == 0:
+        advance_block_start = 1
+    elif max_passed_cycle % 2 == 0:
+        advance_block_start = min(9, max_passed_cycle + 1)
+    else:
+        advance_block_start = ((max_passed_cycle - 1) // 2) * 2 + 1
+
+    # El bloque anual activo avanza según los ciclos ya alcanzados, permitiendo
+    # llevar cursos de arrastre junto con los del año actual cuyos prerrequisitos estén aprobados.
+    annual_start_cycle = max(pending_block_start, advance_block_start)
+    annual_max_cycle = min(10, annual_start_cycle + 1)
 
     eligible = set()
     for course in pending:
@@ -126,12 +138,14 @@ def eligible_course_ids(student, passed=None, courses=None):
         if course.semester is not None and course.semester > annual_max_cycle:
             continue
 
-        # 3. Evaluación de Prerrequisitos
+        # 3. Evaluación de Prerrequisitos (directos y transitivos dentro del par anual)
         reqs_ok = True
         for p in course.prerequisites.all():
             if p.pk not in passed:
-                # Si el prerrequisito es de un año/par anterior y NO se aprobó, BLOQUEA este curso.
-                if p.semester is not None and p.semester < annual_start_cycle:
+                if p.semester is None or p.semester < annual_start_cycle:
+                    reqs_ok = False
+                    break
+                if p.pk not in eligible:
                     reqs_ok = False
                     break
 
