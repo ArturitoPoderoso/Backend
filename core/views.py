@@ -446,7 +446,7 @@ class Catalog(APIView):
         eligible = eligible_course_ids(student, passed)
         sections = (
             Section.objects.filter(period__in=annual_periods, published=True, course_id__in=eligible)
-            .select_related("course")
+            .select_related("course", "period", "teacher")
             .prefetch_related("meetings", "course__prerequisites")
             .annotate(occupied=Count("enrollment_lines"))
             .order_by("course__semester", "course__name", "section_code")
@@ -504,19 +504,40 @@ class PreselectionView(APIView):
 class EnrollmentView(APIView):
     def get(self, request):
         student = need_student(request.user)
-        results = []
-        for enrollment in (
+        enrollments = list(
             Enrollment.objects.filter(student=student)
             .select_related("period")
-            .prefetch_related("lines__section__meetings", "lines__course")
+            .prefetch_related(
+                "lines__section__meetings",
+                "lines__section__course",
+                "lines__section__teacher",
+                "lines__section__period",
+                "lines__course",
+            )
             .order_by("-confirmed_at")
-        ):
+        )
+        section_ids = [line.section_id for e in enrollments for line in e.lines.all()]
+        occupied_map = (
+            dict(
+                EnrollmentLine.objects.filter(section_id__in=section_ids)
+                .values_list("section_id")
+                .annotate(c=Count("id"))
+            )
+            if section_ids
+            else {}
+        )
+        results = []
+        for enrollment in enrollments:
+            sec_list = []
+            for line in enrollment.lines.all():
+                line.section.occupied = occupied_map.get(line.section_id, 0)
+                sec_list.append(section_info(line.section))
             results.append(
                 {
                     "id": enrollment.pk,
                     "period": enrollment.period.code,
                     "confirmed_at": enrollment.confirmed_at,
-                    "sections": [section_info(line.section) for line in enrollment.lines.all()],
+                    "sections": sec_list,
                 }
             )
         return Response(results)
@@ -601,7 +622,7 @@ class AdminData(APIView):
         ]
         sections = [
             dict(section_info(s), period=s.period.code)
-            for s in Section.objects.select_related("period", "course")
+            for s in Section.objects.select_related("period", "course", "teacher")
             .prefetch_related("meetings")
             .annotate(occupied=Count("enrollment_lines"))
             .order_by("-period__code", "cycle", "raw_name", "section_code")
@@ -628,6 +649,15 @@ class AdminData(APIView):
             }
             for t in Teacher.objects.select_related("user").order_by("name")
         ]
+        current_period_obj = next((p for p in periods if p["is_current"]), None)
+        enrolled_students_count = (
+            Enrollment.objects.filter(period__code__startswith=current_period_obj["code"][:4])
+            .values("student_id")
+            .distinct()
+            .count()
+            if current_period_obj
+            else 0
+        )
         return Response(
             {
                 "periods": periods,
@@ -636,6 +666,7 @@ class AdminData(APIView):
                 "sections": sections,
                 "students": students,
                 "teachers": teachers,
+                "enrolled_students_count": enrolled_students_count,
             }
         )
 
@@ -1080,12 +1111,19 @@ class AdminGrade(APIView):
         course = Course.objects.filter(pk=request.data.get("course_id")).first()
         period = Period.objects.filter(pk=request.data.get("period_id")).first()
         if not student or not course or not period or student.plan_id != course.plan_id:
-            raise ValidationError("Alumno, curso o perodo invlido.")
-        
-        missing_reqs = []
-        for req in course.prerequisites.all():
-            if not FinalGrade.objects.filter(student=student, course=req, passed=True).exists():
-                missing_reqs.append(req.curricular_code)
+            raise ValidationError("Alumno, curso o período inválido.")
+
+        reqs = list(course.prerequisites.all())
+        passed_req_ids = (
+            set(
+                FinalGrade.objects.filter(student=student, course__in=reqs, passed=True).values_list(
+                    "course_id", flat=True
+                )
+            )
+            if reqs
+            else set()
+        )
+        missing_reqs = [req.curricular_code for req in reqs if req.pk not in passed_req_ids]
         
         if missing_reqs:
             raise ValidationError(f"No se puede asignar nota. El alumno no ha aprobado los prerrequisitos: {', '.join(missing_reqs)}")

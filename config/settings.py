@@ -66,8 +66,14 @@ TEMPLATES = [
 ]
 WSGI_APPLICATION = "config.wsgi.application"
 if os.environ.get("DATABASE_URL") and not os.environ.get("DJANGO_USE_SQLITE"):
+    db_config = dj_database_url.config(
+        conn_max_age=int(os.environ.get("DJANGO_DB_CONN_MAX_AGE", "60")),
+        conn_health_checks=True,
+    )
+    if "postgresql" in db_config.get("ENGINE", ""):
+        db_config["DISABLE_SERVER_SIDE_CURSORS"] = True
     DATABASES = {
-        "default": dj_database_url.config(conn_max_age=0, conn_health_checks=True),
+        "default": db_config,
     }
 else:
     # SQLite solamente para ejecutar pruebas sin servidor PostgreSQL.

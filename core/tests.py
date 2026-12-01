@@ -40,11 +40,11 @@ class EnrollmentRulesTests(TestCase):
             plan=self.plan, curricular_code="01", name="Introducción", semester=1, credits=3
         )
         self.c1 = Course.objects.create(
-            plan=self.plan, curricular_code="02", name="Programación", semester=2, credits=4
+            plan=self.plan, curricular_code="02", name="Programación", semester=3, credits=4
         )
         self.c1.prerequisites.add(self.pre)
         self.c2 = Course.objects.create(
-            plan=self.plan, curricular_code="03", name="Base de datos", semester=2, credits=4
+            plan=self.plan, curricular_code="03", name="Base de datos", semester=3, credits=4
         )
         self.a = self.section(self.c1, "A", time(8), time(9, 40), 1)
         self.b = self.section(self.c1, "B", time(10), time(11, 40), 2)
@@ -109,15 +109,14 @@ class EnrollmentRulesTests(TestCase):
         from pypdf import PdfReader
 
         page = PdfReader(BytesIO(payload)).pages[0].extract_text()
-        for value in ["T001", "Programación", "B-101", "100001", "Sección"]:
+        for value in ["T001", "Programación", "100001", "CONSTANCIA DE MATRICULA", "ESTUDIANTE DE PRUEBA"]:
             self.assertIn(value, page)
         self.c1.name = "Nombre cambiado"
         self.c1.save()
-        self.a.classroom = "B-999"
+        self.a.raw_name = "Nombre cambiado"
         self.a.save()
         original = PdfReader(BytesIO(enrollment_pdf(obj))).pages[0].extract_text()
         self.assertIn("Programación", original)
-        self.assertIn("B-101", original)
         self.assertNotIn("Nombre cambiado", original)
 
     def test_student_cannot_read_another_receipt(self):

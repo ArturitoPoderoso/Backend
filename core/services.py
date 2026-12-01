@@ -237,7 +237,7 @@ def confirm_enrollment(student, period, section_ids):
             raise ValidationError("Ya existe una matrícula confirmada. Solicita una rectificación al administrador.")
         sections = list(
             Section.objects.select_for_update()
-            .select_related("course")
+            .select_related("course", "period", "teacher")
             .prefetch_related("course__prerequisites", "meetings")
             .filter(id__in=section_ids, period__in=annual_periods, published=True, course__isnull=False)
             .order_by("id")
@@ -246,15 +246,21 @@ def confirm_enrollment(student, period, section_ids):
             raise ValidationError("Una sección no está publicada, no existe o necesita revisión.")
         if len(set(s.course_id for s in sections)) != len(sections):
             raise ValidationError("Elige una sola sección por curso.")
+        occupied_map = dict(
+            EnrollmentLine.objects.filter(section__in=sections)
+            .values_list("section_id")
+            .annotate(c=Count("id"))
+        )
         passed = passed_course_ids(student)
         eligible = eligible_course_ids(student, passed)
         total_credits = 0
         for s in sections:
+            s.occupied = occupied_map.get(s.pk, 0)
             check_course(student, s.course, passed, eligible)
             if s.course.credits is None:
                 raise ValidationError(f"{s.course.name} requiere configurar sus créditos.")
             total_credits += s.course.credits
-            if s.enrollment_lines.count() >= s.capacity:
+            if s.occupied >= s.capacity:
                 raise ValidationError(f"Se agotaron las vacantes de {s.raw_name}, sección {s.section_code}.")
         if total_credits > period.max_credits:
             raise ValidationError(f"Excede el máximo de {period.max_credits} créditos ({total_credits} seleccionados).")
@@ -262,21 +268,19 @@ def confirm_enrollment(student, period, section_ids):
         if conflict:
             raise ValidationError(conflict)
         enrollment = Enrollment.objects.create(student=student, period=period)
-        EnrollmentLine.objects.bulk_create(
-            [
+        snapshot_keys = ["course_name", "official_code", "section", "teacher", "classroom", "meetings"]
+        lines_to_create = []
+        for s in sections:
+            info = section_info(s)
+            lines_to_create.append(
                 EnrollmentLine(
                     enrollment=enrollment,
                     section=s,
                     course=s.course,
-                    snapshot={
-                        key: section_info(s)[key]
-                        for key in ["course_name", "official_code", "section", "teacher", "classroom", "meetings"]
-                    }
-                    | {"credits": s.course.credits},
+                    snapshot={key: info[key] for key in snapshot_keys} | {"credits": s.course.credits},
                 )
-                for s in sections
-            ]
-        )
+            )
+        EnrollmentLine.objects.bulk_create(lines_to_create)
         return enrollment
 
 
