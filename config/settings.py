@@ -19,14 +19,22 @@ SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "development-only-change-before
 DEBUG = os.environ.get("DJANGO_DEBUG", "0" if IS_RENDER else "1") == "1"
 if not DEBUG and SECRET_KEY == "development-only-change-before-production":
     raise RuntimeError("DJANGO_SECRET_KEY es obligatoria fuera del entorno de desarrollo.")
-ALLOWED_HOSTS = os.environ.get("DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
+ALLOWED_HOSTS = [
+    value.strip()
+    for value in os.environ.get("DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
+    if value.strip()
+]
 if render_hostname := os.environ.get("RENDER_EXTERNAL_HOSTNAME"):
     ALLOWED_HOSTS.append(render_hostname)
 CSRF_TRUSTED_ORIGINS = [
-    value
+    value.strip()
     for value in os.environ.get("DJANGO_CSRF_TRUSTED_ORIGINS", "http://127.0.0.1:5173,http://localhost:5173").split(",")
-    if value
+    if value.strip()
 ]
+if IS_RENDER or not DEBUG:
+    for trusted_origin in ("https://*.vercel.app", *([f"https://{render_hostname}"] if render_hostname else [])):
+        if trusted_origin not in CSRF_TRUSTED_ORIGINS:
+            CSRF_TRUSTED_ORIGINS.append(trusted_origin)
 INSTALLED_APPS = [
     "django.contrib.admin",
     "django.contrib.auth",
